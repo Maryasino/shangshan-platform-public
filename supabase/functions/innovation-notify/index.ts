@@ -259,7 +259,7 @@ serve(async (req) => {
       : {
         title: "大创审核结果",
         description: `项目「${project.name}」${stageLabel} 有新的审核结果，点击查看。`,
-        url: `${baseUrl}/#/student/project/${projectId}`,
+        url: `${baseUrl}/#/student/project/${projectId}?stage=${stageId}&submission=${submissionId}`,
       };
 
     try {
