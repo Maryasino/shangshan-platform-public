@@ -2,16 +2,16 @@
 // Edge Function · innovation-qa
 // 大创学生问答：权限隔离 + 组装本项目上下文 + 调模型
 //
+// 数据源（2026-11 对齐 part-B 后）：B 组表
+//   · project_stage_submissions（每阶段最新一条：status / assessment）
+//   · 导师反馈与阶段要求：B 组数据层暂无对应表，v1 上下文不含（D 组接入后再对接）
+//   · assessment 列由 0007_wecom_assessment.sql 增量添加
+//
 // 关键决策：
-//   · 不引入向量库：数据量小且结构化，直接查 requirements / 最新 submission
-//     的 assessment / review.feedback 组装上下文
+//   · 不引入向量库：数据量小且结构化，直接查 project_stage_submissions 组装
 //   · v1 无状态：history 由前端传入（最近 12 条），不写 ai_conversations
-//     （旧表 mode 枚举不含 innovation，不碰旧表）
 //   · 复用 innovation-assess 的 AI_ASSESS_* 环境变量（同一供应商同一 key）
 //   · 权限判定先于任何上下文查询；查询用 service role（避开 RLS）
-//
-// 【同步点】STAGE_STANDARDS 与 innovation-assess/index.ts 中的常量保持一致，
-// Edge Function 无共享模块机制，v1 接受重复。
 // ============================================================
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -33,31 +33,6 @@ const MAX_QUESTION_CHARS = 2000;
 const MAX_CONTEXT_CHARS = 6000;
 const MAX_HISTORY = 12;
 const MODEL_TIMEOUT_MS = 45_000;
-
-// 【同步点】与 innovation-assess/index.ts 的 STAGE_STANDARDS 保持一致
-const STAGE_STANDARDS: Record<string, string[]> = {
-  opening: [
-    "立项背景与意义",
-    "研究目标与内容",
-    "技术路线与方法",
-    "可行性分析",
-    "进度安排",
-  ],
-  midterm: [
-    "已完成工作与阶段性成果",
-    "与计划对比的进度说明",
-    "实验数据与结果分析",
-    "存在问题与解决方案",
-    "下一步计划",
-  ],
-  final: [
-    "目标达成情况",
-    "成果总结",
-    "创新点",
-    "经费使用",
-    "结论与展望",
-  ],
-};
 
 const SYSTEM_PROMPT = `你是「上善若水」平台的大创学生助手。铁律：
 1. 若提供了本项目材料上下文，回答只能依据该上下文和公共流程知识；
@@ -161,26 +136,13 @@ serve(async (req) => {
         });
       }
 
-      const { data: requirements, error: reqError } = await supabase
-        .from("innovation_stage_requirements")
-        .select("stage, materials, deadline, criteria")
-        .eq("project_id", projectId);
-      if (reqError) {
-        return new Response(JSON.stringify({ error: "读取项目资料失败" }), {
-          status: 500,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      // 提交 + 审核反馈（submission_id 在 reviews 上唯一，嵌套结果为 0/1 条）
+      // 提交记录（B 组表；无审核反馈列，v1 上下文只含状态与评估）
       const { data: submissions, error: subError } = await supabase
-        .from("innovation_submissions")
-        .select(
-          "id, stage, status, submitted_at, created_at, assessment, innovation_reviews(feedback)",
-        )
+        .from("project_stage_submissions")
+        .select("id, stage_id, status, submitted_at, version, assessment")
         .eq("project_id", projectId)
         .order("submitted_at", { ascending: true })
-        .order("created_at", { ascending: true });
+        .order("version", { ascending: true });
       if (subError) {
         return new Response(JSON.stringify({ error: "读取项目资料失败" }), {
           status: 500,
@@ -188,57 +150,26 @@ serve(async (req) => {
         });
       }
 
-      // 每阶段取最新一条提交（按 submitted_at, created_at 升序遍历覆盖）
+      // 每阶段取最新一条提交（按 submitted_at, version 升序遍历覆盖）
       const latestByStage = new Map<string, {
         assessment: string | null;
-        feedback: string | null;
         status: string;
       }>();
       for (const s of submissions ?? []) {
-        const reviews = Array.isArray(s.innovation_reviews) ? s.innovation_reviews : [];
-        latestByStage.set(s.stage, {
+        latestByStage.set(s.stage_id, {
           assessment: s.assessment ?? null,
-          feedback: reviews[0]?.feedback ?? null,
           status: s.status,
         });
       }
 
-      const reqByStage = new Map<string, {
-        materials: string[] | null;
-        deadline: string | null;
-        criteria: string | null;
-      }>();
-      for (const r of requirements ?? []) {
-        reqByStage.set(r.stage, {
-          materials: r.materials ?? null,
-          deadline: r.deadline ?? null,
-          criteria: r.criteria ?? null,
-        });
-      }
-
-      const reqLines: string[] = [];
       const subLines: string[] = [];
       for (const stage of STAGES) {
-        const req = reqByStage.get(stage);
-        if (req) {
-          const materials = Array.isArray(req.materials) && req.materials.length > 0
-            ? req.materials.join("、")
-            : "（未列出）";
-          const deadline = req.deadline ?? "未设置";
-          const criteria = req.criteria && req.criteria.trim() !== ""
-            ? req.criteria
-            : `（导师未补充，参照平台统一标准：${(STAGE_STANDARDS[stage] ?? []).join("；")}）`;
-          reqLines.push(`- ${stage}：材料 ${materials}，截止 ${deadline}，评审要点 ${criteria}`);
-        } else {
-          reqLines.push(`- ${stage}：（导师未布置）`);
-        }
-
         const latest = latestByStage.get(stage);
         if (latest) {
           subLines.push(
             `- ${stage}：状态 ${latest.status}；评估意见 ${
               latest.assessment ?? "（暂无）"
-            }；导师反馈 ${latest.feedback ?? "（暂无）"}`,
+            }`,
           );
         } else {
           subLines.push(`- ${stage}：（暂无提交）`);
@@ -247,9 +178,7 @@ serve(async (req) => {
 
       contextBlock = [
         `【项目】${project?.name ?? "（项目名称读取失败）"}`,
-        "【阶段要求】",
-        reqLines.join("\n"),
-        "【最新提交与反馈】",
+        "【各阶段最新提交】",
         subLines.join("\n"),
       ].join("\n");
 

@@ -2,6 +2,12 @@
 // Edge Function · innovation-assess
 // 大创材料 AI 评估：读 submission → 下载并解析文件 → 拼标准 → 调模型 → 覆盖写 assessment
 //
+// 数据源（2026-11 对齐 part-B 后）：B 组表
+//   · project_stage_submissions（id / project_id / stage_id / status / assessment）
+//   · project_stage_files（submission_id → file_path / file_name）
+//   · assessment 列由 0007_wecom_assessment.sql 增量添加
+//   · 导师补充要求：B 组数据层暂无对应表，v1 恒为 null（D 组接入后再对接）
+//
 // 解析器选型（以 deno check 通过 / Deno 运行时兼容为准）：
 //   · .docx / .pptx / .xlsx → jszip 解包 XML 手动提取文本
 //     （exceljs 依赖较多 Node 内建模块，在 Deno 下更容易出兼容问题；
@@ -32,7 +38,6 @@ const BUCKET = "shangshan-files";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUPPORTED_EXTS = ["docx", "pdf", "pptx", "xlsx"];
 
-const MAX_FILES = 4;
 const MAX_FILE_BYTES = 5 * 1024 * 1024; // 单文件 5MB
 const PER_FILE_CHARS = 8000;
 const TOTAL_CHARS = 20000;
@@ -237,10 +242,10 @@ serve(async (req) => {
       });
     }
 
-    // 2) 读提交（不存在 → 404）
+    // 2) 读提交（B 组表 project_stage_submissions；不存在 → 404）
     const { data: submission, error: subError } = await supabase
-      .from("innovation_submissions")
-      .select("id, project_id, stage, status, file_ids")
+      .from("project_stage_submissions")
+      .select("id, project_id, stage_id, status")
       .eq("id", submissionId)
       .maybeSingle();
     if (subError) {
@@ -272,50 +277,31 @@ serve(async (req) => {
       }
     }
 
-    // 4) 导师补充要求（可为 null）
-    const { data: requirement } = await supabase
-      .from("innovation_stage_requirements")
-      .select("criteria")
-      .eq("project_id", submission.project_id)
-      .eq("stage", submission.stage)
-      .maybeSingle();
-    const criteria: string | null = requirement?.criteria ?? null;
+    // 4) 导师补充要求：B 组数据层暂无导师要求表，v1 恒为"（未填写）"（D 组接入后再对接）
 
-    // 5) 读取文件记录
-    const fileIds: string[] = Array.isArray(submission.file_ids) ? submission.file_ids : [];
-    if (fileIds.length === 0) {
-      return new Response(JSON.stringify({ error: "提交无文件" }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-    if (fileIds.length > MAX_FILES) {
-      return new Response(JSON.stringify({ error: `文件数量超过上限（最多 ${MAX_FILES} 个）` }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
+    // 5) 读取文件记录（B 组表：project_stage_files 按 submission_id 关联）
     const { data: fileRows, error: fileError } = await supabase
-      .from("innovation_files")
-      .select("id, storage_path, file_name, mime_type")
-      .in("id", fileIds);
+      .from("project_stage_files")
+      .select("id, file_path, file_name")
+      .eq("submission_id", submissionId);
     if (fileError) {
       return new Response(JSON.stringify({ error: "读取文件记录失败" }), {
         status: 500,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
-
-    // 按 file_ids 顺序排列；记录缺失（文件被删）时跳过
-    const rowById = new Map<string, {
-      id: string;
-      storage_path: string;
-      file_name: string;
-      mime_type: string | null;
-    }>();
-    for (const row of fileRows ?? []) rowById.set(row.id, row);
-    const ordered = fileIds.map((id) => rowById.get(id)).filter((x) => !!x);
+    const ordered = (fileRows ?? []).map((f) => ({
+      id: f.id,
+      storage_path: f.file_path,
+      file_name: f.file_name,
+      mime_type: null as string | null,
+    }));
+    if (ordered.length === 0) {
+      return new Response(JSON.stringify({ error: "提交无文件" }), {
+        status: 400,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
 
     // 无任何支持格式 → 400
     if (!ordered.some((f) => SUPPORTED_EXTS.includes(extOf(f!.file_name)))) {
@@ -375,13 +361,13 @@ serve(async (req) => {
     }
 
     // 7) 拼 prompt
-    const standards = STAGE_STANDARDS[submission.stage] ?? [];
+    const standards = STAGE_STANDARDS[submission.stage_id] ?? [];
     const userPrompt = [
-      `【阶段】${submission.stage}`,
+      `【阶段】${submission.stage_id}`,
       "【统一评审标准】",
       standards.map((s, i) => `${i + 1}. ${s}`).join("\n"),
       "【导师补充要求】",
-      criteria && criteria.trim() !== "" ? criteria : "（未填写）",
+      "（未填写）",
       "【材料清单】",
       materialBlocks.join("\n\n"),
     ].join("\n");
@@ -443,9 +429,9 @@ serve(async (req) => {
       });
     }
 
-    // 9) 覆盖式写入 + 审计
+    // 9) 覆盖式写入 + 审计（B 组表）
     const { error: updateError } = await supabase
-      .from("innovation_submissions")
+      .from("project_stage_submissions")
       .update({ assessment })
       .eq("id", submissionId);
     if (updateError) {
@@ -458,11 +444,11 @@ serve(async (req) => {
     await supabase.from("audit_logs").insert({
       actor_id: user.id,
       action: "innovation.assessed",
-      entity: "innovation_submissions",
+      entity: "project_stage_submissions",
       entity_id: submissionId,
       detail: {
         projectId: submission.project_id,
-        stage: submission.stage,
+        stage: submission.stage_id,
         fileCount: ordered.length,
         model,
       },

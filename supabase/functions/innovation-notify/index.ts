@@ -279,7 +279,7 @@ serve(async (req) => {
     await supabase.from("audit_logs").insert({
       actor_id: user.id,
       action: "innovation.notified",
-      entity: "innovation_submissions",
+      entity: "project_stage_submissions",
       entity_id: submissionId,
       detail: { event, receivers: wecomUserIds.length },
     });
