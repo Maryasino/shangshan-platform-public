@@ -1,4 +1,4 @@
-﻿-- Part B: uploaded drafts and immutable, numbered submissions.
+-- Part B: uploaded drafts and immutable, numbered submissions.
 create table public.project_stage_submissions (
   id uuid primary key,
   project_id uuid not null references public.projects(id) on delete cascade,

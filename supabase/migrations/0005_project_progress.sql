@@ -1,4 +1,4 @@
-﻿-- A member can read their project, and only its assigned mentor can give feedback.
+-- A member can read their project, and only its assigned mentor can give feedback.
 create function public.can_read_innovation_project(target uuid) returns boolean
 language sql stable security definer set search_path = '' as $$
   select exists (
